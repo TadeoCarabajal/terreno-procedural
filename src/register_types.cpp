@@ -1,4 +1,5 @@
 #include "planet_generator.h"
+#include "planet_terrain.h"
 
 #include <gdextension_interface.h>
 #include <godot_cpp/core/class_db.hpp>
@@ -14,6 +15,7 @@ void initialize_terreno(ModuleInitializationLevel level) {
 		return;
 	}
 	GDREGISTER_CLASS(PlanetGenerator);
+	GDREGISTER_CLASS(PlanetTerrain);
 }
 
 void uninitialize_terreno(ModuleInitializationLevel level) {

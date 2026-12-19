@@ -80,6 +80,24 @@ public:
 	// erosión. El clima la reemplaza y llama a recompute_flow().
 	void set_runoff(std::vector<double> runoff_m_per_yr);
 
+	// Suma delta_m a la altura de una celda de tierra (por ejemplo, por una
+	// edición del terreno). No recalcula nada: después llamar a
+	// recompute_flow_local() o recompute_flow().
+	void adjust_height(uint32_t c, double delta_m);
+
+	struct FlowChange {
+		std::vector<uint32_t> region; // celdas recalculadas con priority-flood
+		std::vector<uint32_t> receiver_changed; // celdas cuyo receptor cambió
+		std::vector<uint32_t> discharge_changed; // celdas cuyo caudal cambió más que la tolerancia
+	};
+
+	// Recalcula el drenaje solo en las cuencas de las celdas dadas y en las
+	// cuencas vecinas: el priority-flood (lo caro) se restringe a esa región y
+	// usa como bordes el océano y la tierra de alrededor con su nivel actual.
+	// Después se reconstruye el orden y se acumula el caudal en todo el
+	// planeta, que es O(n) y barato.
+	FlowChange recompute_flow_local(const std::vector<uint32_t> &cells, double discharge_tolerance = 0.02);
+
 	const CubeSphere &grid() const { return grid_; }
 	const DrainageParams &params() const { return params_; }
 
@@ -104,6 +122,8 @@ private:
 	void compute_receivers_and_order();
 	void accumulate();
 	void erode_step();
+	void compute_receiver(uint32_t c);
+	void rebuild_order();
 
 	const CubeSphere &grid_;
 	DrainageParams params_;

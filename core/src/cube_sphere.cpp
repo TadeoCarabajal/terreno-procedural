@@ -69,12 +69,10 @@ CubeSphere::CubeSphere(int resolution, double radius_m) :
 	build_neighbors();
 }
 
-uint32_t CubeSphere::locate(const Vec3 &direction) const {
+void CubeSphere::face_coords(const Vec3 &direction, int &face, double &s, double &t) {
 	const double ax = std::abs(direction.x);
 	const double ay = std::abs(direction.y);
 	const double az = std::abs(direction.z);
-
-	int face;
 	if (ax >= ay && ax >= az) {
 		face = direction.x >= 0.0 ? 0 : 1;
 	} else if (ay >= az) {
@@ -82,11 +80,16 @@ uint32_t CubeSphere::locate(const Vec3 &direction) const {
 	} else {
 		face = direction.z >= 0.0 ? 4 : 5;
 	}
-
 	const FaceAxes &f = FACES[face];
 	const Vec3 cube = direction / direction.dot(f.n);
-	const double s = unwarp(cube.dot(f.u));
-	const double t = unwarp(cube.dot(f.v));
+	s = unwarp(cube.dot(f.u));
+	t = unwarp(cube.dot(f.v));
+}
+
+uint32_t CubeSphere::locate(const Vec3 &direction) const {
+	int face;
+	double s, t;
+	face_coords(direction, face, s, t);
 	const int i = std::clamp(static_cast<int>((s + 1.0) * 0.5 * n_), 0, n_ - 1);
 	const int j = std::clamp(static_cast<int>((t + 1.0) * 0.5 * n_), 0, n_ - 1);
 	return index(face, i, j);

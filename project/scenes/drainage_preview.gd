@@ -4,7 +4,8 @@ extends Control
 ##
 ## Teclas: 1 relieve, 2 caudal, 3 cuencas, 4 levantamiento, 5 temperatura,
 ## 6 precipitación y vientos, 7 biomas, R nueva semilla, S guardar el mapa
-## actual en user://. Con el mouse sobre el mapa se ve el clima del lugar.
+## actual en user://, Tab vuelve a la vista 3D. Con el mouse sobre el mapa se
+## ve el clima del lugar.
 
 const MAP_NAMES := ["Relieve", "Caudal", "Cuencas", "Levantamiento",
 		"Temperatura", "Precipitación y vientos", "Biomas"]
@@ -56,7 +57,7 @@ func _show_map() -> void:
 		MAP_NAMES[_mode], seed_value, s.cells, s.land_fraction * 100.0,
 		int(s.max_height_m), s.get("land_temperature_c", 0.0),
 		int(s.get("land_precipitation_mm", 0.0)), int(s.generation_ms), int(s.get("climate_ms", 0.0))]
-	_info.text = _summary + "\n1-7 cambia el mapa, R nueva semilla, S guarda PNG"
+	_info.text = _summary + "\n1-7 cambia el mapa, R nueva semilla, S guarda PNG, Tab vista 3D"
 
 
 func _build_legend() -> void:
@@ -119,6 +120,10 @@ func _unhandled_key_input(event: InputEvent) -> void:
 		KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6, KEY_7:
 			_mode = key.keycode - KEY_1
 			_show_map()
+		KEY_TAB:
+			get_tree().change_scene_to_file("res://scenes/planet_terrain.tscn")
+		KEY_TAB:
+			get_tree().change_scene_to_file("res://scenes/planet_terrain.tscn")
 		KEY_R:
 			seed_value = randi()
 			_regenerate()

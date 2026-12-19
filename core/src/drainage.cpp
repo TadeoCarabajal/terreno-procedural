@@ -215,17 +215,23 @@ void DrainageSimulator::compute_receivers_and_order() {
 		if (ocean_[c] || !visited[c]) {
 			continue;
 		}
-		const auto &nb = grid_.neighbors(c);
-		double best_slope = 0.0;
-		for (uint8_t k = 0; k < nb.count; ++k) {
-			const uint32_t o = nb.cell[k];
-			const double h_o = ocean_[o] ? 0.0 : filled_[o];
-			const double slope = (filled_[c] - h_o) / nb.distance[k];
-			if (slope > best_slope) {
-				best_slope = slope;
-				receiver_[c] = o;
-				receiver_distance_[c] = nb.distance[k];
-			}
+		compute_receiver(c);
+	}
+}
+
+void DrainageSimulator::compute_receiver(uint32_t c) {
+	receiver_[c] = NO_CELL;
+	receiver_distance_[c] = 0.0;
+	const auto &nb = grid_.neighbors(c);
+	double best_slope = 0.0;
+	for (uint8_t k = 0; k < nb.count; ++k) {
+		const uint32_t o = nb.cell[k];
+		const double h_o = ocean_[o] ? 0.0 : filled_[o];
+		const double slope = (filled_[c] - h_o) / nb.distance[k];
+		if (slope > best_slope) {
+			best_slope = slope;
+			receiver_[c] = o;
+			receiver_distance_[c] = nb.distance[k];
 		}
 	}
 }
@@ -300,6 +306,148 @@ void DrainageSimulator::generate(const Progress &progress) {
 void DrainageSimulator::recompute_flow() {
 	compute_receivers_and_order();
 	accumulate();
+}
+
+void DrainageSimulator::adjust_height(uint32_t c, double delta_m) {
+	if (c < height_.size() && !ocean_[c]) {
+		height_[c] += delta_m;
+	}
+}
+
+void DrainageSimulator::rebuild_order() {
+	// Orden topológico desde las desembocaduras: BFS sobre los donantes.
+	const uint32_t n = grid_.cell_count();
+	std::vector<uint32_t> start(n + 1, 0);
+	for (uint32_t c = 0; c < n; ++c) {
+		const uint32_t r = receiver_[c];
+		if (!ocean_[c] && r != NO_CELL && !ocean_[r]) {
+			++start[r + 1];
+		}
+	}
+	for (uint32_t c = 0; c < n; ++c) {
+		start[c + 1] += start[c];
+	}
+	std::vector<uint32_t> donors(start[n]);
+	std::vector<uint32_t> fill(start.begin(), start.end() - 1);
+	for (uint32_t c = 0; c < n; ++c) {
+		const uint32_t r = receiver_[c];
+		if (!ocean_[c] && r != NO_CELL && !ocean_[r]) {
+			donors[fill[r]++] = c;
+		}
+	}
+	order_.clear();
+	for (uint32_t c = 0; c < n; ++c) {
+		const uint32_t r = receiver_[c];
+		if (!ocean_[c] && r != NO_CELL && ocean_[r]) {
+			order_.push_back(c);
+		}
+	}
+	for (size_t q = 0; q < order_.size(); ++q) {
+		const uint32_t c = order_[q];
+		for (uint32_t k = start[c]; k < start[c + 1]; ++k) {
+			order_.push_back(donors[k]);
+		}
+	}
+}
+
+DrainageSimulator::FlowChange DrainageSimulator::recompute_flow_local(const std::vector<uint32_t> &cells,
+		double discharge_tolerance) {
+	FlowChange change;
+	const uint32_t n = grid_.cell_count();
+	const double eps = params_.fill_epsilon_m;
+
+	// 1) Cuencas afectadas: las de las celdas editadas y las de sus vecinas
+	//    (una edición cerca de una divisoria puede desviar el agua a la otra).
+	std::vector<uint32_t> basins;
+	auto add_basin = [&](uint32_t c) {
+		if (c >= n || ocean_[c] || basin_[c] == NO_CELL) {
+			return;
+		}
+		if (std::find(basins.begin(), basins.end(), basin_[c]) == basins.end()) {
+			basins.push_back(basin_[c]);
+		}
+	};
+	for (const uint32_t c : cells) {
+		add_basin(c);
+		if (c < n) {
+			const auto &nb = grid_.neighbors(c);
+			for (uint8_t k = 0; k < nb.count; ++k) {
+				add_basin(nb.cell[k]);
+			}
+		}
+	}
+	if (basins.empty()) {
+		return change;
+	}
+	std::sort(basins.begin(), basins.end());
+
+	std::vector<uint8_t> in_region(n, 0);
+	for (uint32_t c = 0; c < n; ++c) {
+		if (!ocean_[c] && basin_[c] != NO_CELL && std::binary_search(basins.begin(), basins.end(), basin_[c])) {
+			in_region[c] = 1;
+			change.region.push_back(c);
+		}
+	}
+
+	// 2) Priority-flood restringido. Semillas: océano vecino (nivel 0) y tierra
+	//    de otras cuencas vecina a la región (con su nivel rellenado actual).
+	using Entry = std::pair<double, uint32_t>;
+	std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> heap;
+	std::vector<uint8_t> visited(n, 0);
+	for (const uint32_t c : change.region) {
+		const auto &nb = grid_.neighbors(c);
+		for (uint8_t k = 0; k < nb.count; ++k) {
+			const uint32_t o = nb.cell[k];
+			if (in_region[o] || visited[o]) {
+				continue;
+			}
+			visited[o] = 1;
+			heap.emplace(ocean_[o] ? 0.0 : filled_[o], o);
+		}
+	}
+	while (!heap.empty()) {
+		const auto [level, c] = heap.top();
+		heap.pop();
+		const auto &nb = grid_.neighbors(c);
+		for (uint8_t k = 0; k < nb.count; ++k) {
+			const uint32_t o = nb.cell[k];
+			if (!in_region[o] || visited[o]) {
+				continue;
+			}
+			visited[o] = 1;
+			filled_[o] = std::max(height_[o], level + eps);
+			heap.emplace(filled_[o], o);
+		}
+	}
+
+	// 3) Receptores nuevos de la región; el resto del planeta no cambia.
+	const std::vector<uint32_t> old_receiver = receiver_;
+	const std::vector<double> old_discharge = discharge_;
+	for (const uint32_t c : change.region) {
+		if (visited[c]) {
+			compute_receiver(c);
+		} else {
+			receiver_[c] = NO_CELL;
+		}
+		if (receiver_[c] != old_receiver[c]) {
+			change.receiver_changed.push_back(c);
+		}
+	}
+
+	// 4) Orden y acumulación globales (lineales).
+	rebuild_order();
+	accumulate();
+	for (uint32_t c = 0; c < n; ++c) {
+		if (ocean_[c]) {
+			continue;
+		}
+		const double a = old_discharge[c];
+		const double b = discharge_[c];
+		if (std::abs(a - b) > discharge_tolerance * std::max(std::max(a, b), 1e-9)) {
+			change.discharge_changed.push_back(c);
+		}
+	}
+	return change;
 }
 
 double DrainageSimulator::max_height() const {

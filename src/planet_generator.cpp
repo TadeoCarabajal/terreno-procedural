@@ -16,13 +16,13 @@ void PlanetGenerator::generate() {
 	const auto t0 = std::chrono::steady_clock::now();
 	climate_.reset();
 	sim_.reset();
-	grid_ = std::make_unique<tp::CubeSphere>(std::clamp(resolution_, 8, 1024), radius_km_ * 1000.0);
+	grid_ = std::make_shared<tp::CubeSphere>(std::clamp(resolution_, 8, 1024), radius_km_ * 1000.0);
 
 	tp::DrainageParams params;
 	params.seed = static_cast<uint64_t>(seed_);
 	params.iterations = std::max(0, iterations_);
 	params.ocean_fraction = ocean_fraction_;
-	sim_ = std::make_unique<tp::DrainageSimulator>(*grid_, params);
+	sim_ = std::make_shared<tp::DrainageSimulator>(*grid_, params);
 	sim_->generate();
 	regenerate_climate();
 
@@ -37,7 +37,7 @@ void PlanetGenerator::regenerate_climate() {
 	params.equator_temperature_c = equator_temperature_c_;
 	params.pole_temperature_c = pole_temperature_c_;
 	params.mean_precipitation_m_per_yr = std::max(0.0, mean_precipitation_mm_) / 1000.0;
-	climate_ = std::make_unique<tp::ClimateSimulator>(*sim_, params);
+	climate_ = std::make_shared<tp::ClimateSimulator>(*sim_, params);
 	climate_->generate();
 	climate_->apply_to_drainage(*sim_);
 	climate_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

@@ -79,6 +79,12 @@ public:
 	Dictionary get_climate_at(const Vector3 &direction) const;
 	Dictionary get_stats() const;
 
+	// Acceso desde C++ (PlanetTerrain). Son punteros compartidos: si el
+	// generador vuelve a generar, quien los tenga conserva el planeta viejo.
+	std::shared_ptr<tp::CubeSphere> grid_ptr() const { return grid_; }
+	std::shared_ptr<tp::DrainageSimulator> drainage_ptr() const { return sim_; }
+	std::shared_ptr<tp::ClimateSimulator> climate_ptr() const { return climate_; }
+
 protected:
 	static void _bind_methods();
 
@@ -95,9 +101,9 @@ private:
 
 	Ref<Image> field_image(const std::vector<double> &values, int width, double scale) const;
 
-	std::unique_ptr<tp::CubeSphere> grid_;
-	std::unique_ptr<tp::DrainageSimulator> sim_;
-	std::unique_ptr<tp::ClimateSimulator> climate_;
+	std::shared_ptr<tp::CubeSphere> grid_;
+	std::shared_ptr<tp::DrainageSimulator> sim_;
+	std::shared_ptr<tp::ClimateSimulator> climate_;
 	double generation_ms_ = 0.0;
 	double climate_ms_ = 0.0;
 };

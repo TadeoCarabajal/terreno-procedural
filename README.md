@@ -11,8 +11,8 @@ El plan completo está en [docs/plan.md](docs/plan.md).
 
 | Carpeta | Contenido |
 |---|---|
-| `core/` | Núcleo en C++17 sin dependencias de Godot: grilla esférica, ruido, drenaje, clima, mapas. |
-| `src/` | GDExtension: clases expuestas a Godot (`PlanetGenerator`). |
+| `core/` | Núcleo en C++17 sin dependencias de Godot: grilla esférica, ruido, drenaje, clima, mapas, terreno 3D (Surface Nets, LOD, hilos). |
+| `src/` | GDExtension: clases expuestas a Godot (`PlanetGenerator`, `PlanetTerrain`). |
 | `project/` | Proyecto de Godot con la escena de prueba. |
 | `tools/` | Herramienta de consola que genera los mapas en PNG. |
 | `tests/` | Pruebas del núcleo. |
@@ -26,17 +26,58 @@ con C++"), Python 3 y SCons (`pip install scons`).
 ```powershell
 git clone --recursive https://github.com/TadeoCarabajal/terreno-procedural.git
 cd terreno-procedural
-scons platform=windows target=template_debug
+python -m SCons platform=windows target=template_debug
 ```
 
 La primera vez tarda varios minutos porque compila `godot-cpp`. La DLL queda
 en `project/bin/`. Después abrí `project/project.godot` con Godot 4.7 y
-ejecutá la escena principal.
+ejecutá la escena principal (`F5`).
 
-Teclas en la escena: `1` relieve, `2` caudal, `3` cuencas, `4`
+### Vista 3D (escena principal)
+
+Genera el planeta (unos segundos) y te deja volando a 80 m sobre un río.
+
+| Tecla | Acción |
+|---|---|
+| Mouse | mirar (Esc libera el mouse, clic lo vuelve a capturar) |
+| W A S D | moverse |
+| E / Q (o Espacio / C) | subir / bajar volando |
+| Shift | más rápido |
+| Rueda | velocidad de vuelo (de 2 m/s a 200 km/s: se puede salir al espacio) |
+| F | alternar volar / caminar (caminando, Espacio salta) |
+| Clic izquierdo | excavar una esfera donde apunta la mira |
+| Clic derecho | agregar tierra |
+| `[` y `]` | radio del pincel (0,5 m a 5 km) |
+| Tab | mapa 2D (y Tab en el mapa vuelve al 3D) |
+| R | otro planeta |
+| H | ocultar el texto |
+
+Si excavás o rellenás donde pasa un río, el texto avisa que se recalculó su
+subcuenca. Con un pincel grande (por ejemplo 2 km) podés represar un río y
+ver si cambia de camino.
+
+### Mapa 2D
+
+Teclas en el mapa: `1` relieve, `2` caudal, `3` cuencas, `4`
 levantamiento, `5` temperatura, `6` precipitación y vientos, `7` biomas,
 `R` nueva semilla, `S` guarda el mapa en PNG. Con el mouse sobre el mapa se
 ve el clima del lugar (bioma, altura, temperatura, lluvia, caudal).
+
+## Terreno 3D desde GDScript
+
+```gdscript
+# PlanetTerrain es un Node3D. focus_path apunta al jugador o a la cámara.
+$Terrain.generator = gen            # un PlanetGenerator ya generado
+$Terrain.start()                    # Vector3(): elige un lugar junto a un río
+var hit: Dictionary = $Terrain.raycast(cam.global_position, -cam.global_basis.z, 500.0)
+if hit.hit:
+    var r: Dictionary = $Terrain.edit(hit.position, 2.0, false)  # excavar 2 m
+    print(r.touched_river, " ", r.rerouted_cells)
+print($Terrain.get_location(player.global_position))  # lat, lon, altura, bioma...
+```
+
+Los nodos que tengan que acompañar al jugador cuando se mueve el origen van
+en el grupo `floating_origin` (o escuchan la señal `origin_shifted`).
 
 ## Clima desde GDScript
 
@@ -71,3 +112,6 @@ build/Release/drainage_preview --seed 3 --res 128 --out .
 ```powershell
 godot --headless --path project -s res://tests/smoke_test.gd
 ```
+
+Genera un planeta chico, revisa mapas y clima, carga el terreno 3D, tira un
+rayo, excava y prueba el origen flotante.
