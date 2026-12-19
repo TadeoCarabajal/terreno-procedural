@@ -15,6 +15,7 @@ add_library(tp_core STATIC
   core/src/noise.cpp
   core/src/drainage.cpp
   core/src/maps.cpp
+  core/src/climate.cpp
 )
 target_include_directories(tp_core PUBLIC core/include)
 if(MSVC)
