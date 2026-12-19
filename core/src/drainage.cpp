@@ -65,7 +65,7 @@ DrainageSimulator::DrainageSimulator(const CubeSphere &grid, const DrainageParam
 	height_.assign(n, 0.0);
 	filled_.assign(n, 0.0);
 	uplift_.assign(n, 0.0);
-	precipitation_.assign(n, 1.0);
+	runoff_.assign(n, 1.0);
 	receiver_.assign(n, NO_CELL);
 	receiver_distance_.assign(n, 0.0);
 	drainage_area_.assign(n, 0.0);
@@ -73,9 +73,9 @@ DrainageSimulator::DrainageSimulator(const CubeSphere &grid, const DrainageParam
 	basin_.assign(n, NO_CELL);
 }
 
-void DrainageSimulator::set_precipitation(std::vector<double> precipitation_m_per_yr) {
-	if (precipitation_m_per_yr.size() == grid_.cell_count()) {
-		precipitation_ = std::move(precipitation_m_per_yr);
+void DrainageSimulator::set_runoff(std::vector<double> runoff_m_per_yr) {
+	if (runoff_m_per_yr.size() == grid_.cell_count()) {
+		runoff_ = std::move(runoff_m_per_yr);
 	}
 }
 
@@ -234,11 +234,13 @@ void DrainageSimulator::accumulate() {
 	const uint32_t n = grid_.cell_count();
 	for (uint32_t c = 0; c < n; ++c) {
 		drainage_area_[c] = ocean_[c] ? 0.0 : grid_.area(c);
-		discharge_[c] = ocean_[c] ? 0.0 : grid_.area(c) * precipitation_[c] / SECONDS_PER_YEAR;
+		discharge_[c] = ocean_[c] ? 0.0 : grid_.area(c) * runoff_[c] / SECONDS_PER_YEAR;
 	}
 	// De aguas arriba hacia aguas abajo: recorrido inverso del orden.
 	for (auto it = order_.rbegin(); it != order_.rend(); ++it) {
 		const uint32_t c = *it;
+		// Ya llegó todo lo de aguas arriba: un lago árido no puede dar caudal negativo.
+		discharge_[c] = std::max(0.0, discharge_[c]);
 		const uint32_t r = receiver_[c];
 		if (r != NO_CELL && !ocean_[r]) {
 			drainage_area_[r] += drainage_area_[c];

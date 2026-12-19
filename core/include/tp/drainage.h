@@ -70,12 +70,15 @@ public:
 	void generate(const Progress &progress = {});
 
 	// Recalcula receptores, área de drenaje, caudal, lagos y cuencas sin
-	// erosionar. Se usa cuando cambia la precipitación (clima) o la altura.
+	// erosionar. Se usa cuando cambia la escorrentía (clima) o la altura.
 	void recompute_flow();
 
-	// Precipitación anual por celda (m/año). Por defecto 1 m/año uniforme.
-	// El paso de clima la reemplaza y llama a recompute_flow().
-	void set_precipitation(std::vector<double> precipitation_m_per_yr);
+	// Escorrentía anual por celda (m/año): el agua que llega a los ríos, es
+	// decir la precipitación menos la evapotranspiración. Puede ser negativa
+	// en lagos de zonas áridas (evaporan más de lo que reciben); el caudal
+	// nunca baja de cero. Por defecto 1 m/año uniforme, que es lo que usa la
+	// erosión. El clima la reemplaza y llama a recompute_flow().
+	void set_runoff(std::vector<double> runoff_m_per_yr);
 
 	const CubeSphere &grid() const { return grid_; }
 	const DrainageParams &params() const { return params_; }
@@ -86,7 +89,7 @@ public:
 	double lake_depth(uint32_t c) const { return ocean_[c] ? 0.0 : filled_[c] - height_[c]; }
 	uint32_t receiver(uint32_t c) const { return receiver_[c]; } // NO_CELL en océano
 	double drainage_area(uint32_t c) const { return drainage_area_[c]; } // m²
-	double discharge(uint32_t c) const { return discharge_[c]; } // m³/s (sin evaporación todavía)
+	double discharge(uint32_t c) const { return discharge_[c]; } // m³/s
 	uint32_t basin(uint32_t c) const { return basin_[c]; } // celda de desembocadura
 	double uplift(uint32_t c) const { return uplift_[c]; } // m/año
 
@@ -109,7 +112,7 @@ private:
 	std::vector<double> height_;
 	std::vector<double> filled_;
 	std::vector<double> uplift_;
-	std::vector<double> precipitation_;
+	std::vector<double> runoff_;
 	std::vector<uint32_t> receiver_;
 	std::vector<double> receiver_distance_;
 	std::vector<uint32_t> order_;

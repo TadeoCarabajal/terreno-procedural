@@ -11,7 +11,7 @@ El plan completo está en [docs/plan.md](docs/plan.md).
 
 | Carpeta | Contenido |
 |---|---|
-| `core/` | Núcleo en C++17 sin dependencias de Godot: grilla esférica, ruido, drenaje, mapas. |
+| `core/` | Núcleo en C++17 sin dependencias de Godot: grilla esférica, ruido, drenaje, clima, mapas. |
 | `src/` | GDExtension: clases expuestas a Godot (`PlanetGenerator`). |
 | `project/` | Proyecto de Godot con la escena de prueba. |
 | `tools/` | Herramienta de consola que genera los mapas en PNG. |
@@ -34,7 +34,28 @@ en `project/bin/`. Después abrí `project/project.godot` con Godot 4.7 y
 ejecutá la escena principal.
 
 Teclas en la escena: `1` relieve, `2` caudal, `3` cuencas, `4`
-levantamiento, `R` nueva semilla, `S` guarda el mapa en PNG.
+levantamiento, `5` temperatura, `6` precipitación y vientos, `7` biomas,
+`R` nueva semilla, `S` guarda el mapa en PNG. Con el mouse sobre el mapa se
+ve el clima del lugar (bioma, altura, temperatura, lluvia, caudal).
+
+## Clima desde GDScript
+
+```gdscript
+var gen := PlanetGenerator.new()
+gen.seed = 3
+gen.generate()                      # relieve + clima + caudales
+var c := gen.get_climate_at(Vector3(1, 0.3, 0))
+print(c.biome_name, " ", c.temperature, " °C ", c.precipitation, " mm")
+
+# Glaciación: recalcula solo el clima y los ríos, sin volver a erosionar.
+gen.equator_temperature = 21.0
+gen.pole_temperature = -35.0
+gen.regenerate_climate()
+```
+
+También hay imágenes por píxel: `get_temperature_image` (°C),
+`get_precipitation_image` (mm) y `get_biome_image` (índice de bioma, con
+`get_biome_names` y `get_biome_colors`).
 
 ## Núcleo, pruebas y herramienta de consola (CMake)
 
