@@ -1,0 +1,14 @@
+; Proyecto de prueba del motor de terreno procedural.
+
+config_version=5
+
+[application]
+
+config/name="Terreno procedural"
+run/main_scene="res://scenes/drainage_preview.tscn"
+config/features=PackedStringArray("4.7")
+
+[display]
+
+window/size/viewport_width=1600
+window/size/viewport_height=900

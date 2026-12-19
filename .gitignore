@@ -1,0 +1,23 @@
+# Compilación
+build/
+*.o
+*.os
+*.obj
+*.lib
+*.exp
+*.pdb
+.sconsign*.dblite
+project/bin/*.dll
+project/bin/*.so
+project/bin/*.dylib
+project/bin/*.framework/
+
+# Godot
+project/.godot/
+*.import
+*.uid
+
+# Editores
+.vs/
+.vscode/
+*.swp
