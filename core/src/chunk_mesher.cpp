@@ -22,13 +22,6 @@ inline void grow(Vec3 &bmin, Vec3 &bmax, const Vec3 &p) {
 	bmax = Vec3(std::max(bmax.x, p.x), std::max(bmax.y, p.y), std::max(bmax.z, p.z));
 }
 
-double box_distance(const Vec3 &p, const Vec3 &bmin, const Vec3 &bmax) {
-	const double dx = std::max({ bmin.x - p.x, 0.0, p.x - bmax.x });
-	const double dy = std::max({ bmin.y - p.y, 0.0, p.y - bmax.y });
-	const double dz = std::max({ bmin.z - p.z, 0.0, p.z - bmax.z });
-	return std::sqrt(dx * dx + dy * dy + dz * dz);
-}
-
 struct Vertex {
 	Vec3 world; // relativa al origen del chunk
 	Vec3 up; // dirección radial
@@ -143,14 +136,46 @@ void chunk_bounds(const ChunkKey &key, double radius, double hmin, double hmax, 
 	bmax = bmax + Vec3(sag, sag, sag);
 }
 
-std::vector<uint32_t> edits_in_box(const EditList &edits, const Vec3 &bmin, const Vec3 &bmax, double voxel) {
+bool edit_reaches_chunk(const TerrainEdit &edit, const ChunkKey &key, double radius, int cells) {
+	const int N = std::max(4, cells);
+	const double voxel = chunk_voxel_size(radius, key.depth, N);
+	if (edit.radius < 0.5 * voxel) {
+		return false; // más chica que medio vóxel: no se vería a este nivel
+	}
+	const double rc = edit.center.length();
+	if (rc <= 0.0) {
+		return false;
+	}
+	double s0, t0, size;
+	chunk_rect(key, s0, t0, size);
+	const double ds = size / N;
+	// Cono que contiene la columna del chunk con la celda de relleno: eje en
+	// el centro y abertura hasta la esquina más lejana.
+	const Vec3 axis = CubeSphere::face_point(key.face, s0 + 0.5 * size, t0 + 0.5 * size);
+	double cos_open = 1.0;
+	for (int c = 0; c < 4; ++c) {
+		const double s = (c & 1) ? s0 + size + ds : s0 - ds;
+		const double t = (c & 2) ? t0 + size + ds : t0 - ds;
+		cos_open = std::min(cos_open, CubeSphere::face_point(key.face, s, t).dot(axis));
+	}
+	const double open = std::acos(std::clamp(cos_open, -1.0, 1.0));
+	const double angle = std::acos(std::clamp((edit.center / rc).dot(axis), -1.0, 1.0));
+	const double outside = angle - open;
+	if (outside <= 0.0) {
+		return true;
+	}
+	if (outside >= 0.5 * PI) {
+		return false;
+	}
+	// Distancia del centro de la edición al borde del cono. La suavización
+	// (k = 0,2 r) y un par de vóxeles de margen cubren la mezcla con el terreno.
+	return rc * std::sin(outside) <= 1.2 * edit.radius + 2.0 * voxel;
+}
+
+std::vector<uint32_t> edits_for_chunk(const EditList &edits, const ChunkKey &key, double radius, int cells) {
 	std::vector<uint32_t> out;
 	for (uint32_t i = 0; i < edits.size(); ++i) {
-		const TerrainEdit &e = edits[i];
-		if (e.radius < 0.5 * voxel) {
-			continue; // más chica que medio vóxel: no se vería a este nivel
-		}
-		if (box_distance(e.center, bmin, bmax) <= 1.2 * e.radius + 2.0 * voxel) {
+		if (edit_reaches_chunk(edits[i], key, radius, cells)) {
 			out.push_back(i);
 		}
 	}
@@ -204,10 +229,11 @@ std::shared_ptr<ChunkMesh> build_chunk(const TerrainSource &source, const EditLi
 	mesh->columns = columns;
 	const ColumnData &cols = *columns;
 
-	// 2) Ediciones que alcanzan el chunk y rango radial a mallar.
+	// 2) Ediciones que alcanzan la columna del chunk (a cualquier altura) y
+	//    rango radial a mallar, que se estira para incluirlas enteras.
 	Vec3 bmin, bmax;
 	chunk_bounds(key, R, cols.min_height, cols.max_height, bmin, bmax);
-	const std::vector<uint32_t> which = edits_in_box(edits, bmin, bmax, voxel);
+	const std::vector<uint32_t> which = edits_for_chunk(edits, key, R, N);
 	double rlo = R + cols.min_height - 2.0 * voxel;
 	double rhi = R + cols.max_height + 2.0 * voxel;
 	for (const uint32_t i : which) {

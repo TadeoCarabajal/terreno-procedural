@@ -79,8 +79,13 @@ double chunk_edge_length(double radius, int depth);
 void chunk_rect(const ChunkKey &key, double &s0, double &t0, double &size);
 // Caja aproximada del chunk para alturas entre hmin y hmax (m).
 void chunk_bounds(const ChunkKey &key, double radius, double hmin, double hmax, Vec3 &bmin, Vec3 &bmax);
-// Índices de las ediciones que alcanzan una caja al nivel de detalle dado.
-std::vector<uint32_t> edits_in_box(const EditList &edits, const Vec3 &bmin, const Vec3 &bmax, double voxel);
+// ¿La edición alcanza la columna del chunk (con su celda de relleno), a
+// cualquier altura? Las más chicas que medio vóxel no cuentan a ese nivel.
+// Es una prueba lateral: un pozo hondo o una torre alta siguen contando
+// aunque queden lejos de la superficie original del chunk.
+bool edit_reaches_chunk(const TerrainEdit &edit, const ChunkKey &key, double radius, int cells);
+// Índices de las ediciones que alcanzan la columna del chunk.
+std::vector<uint32_t> edits_for_chunk(const EditList &edits, const ChunkKey &key, double radius, int cells);
 
 // Construye la malla de un chunk. columns: alturas ya calculadas para este
 // chunk (o nulo para calcularlas).
