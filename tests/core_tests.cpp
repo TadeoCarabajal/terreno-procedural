@@ -330,17 +330,20 @@ void test_chunks() {
 	const double edge = s0 + size;
 	const auto pa = boundary_points(*ma, edge - ds * 1.0001, edge);
 	const auto pb = boundary_points(*mb, edge - ds * 1.0001, edge);
-	CHECK(!pa.empty());
+	CHECK(!pa.empty() && !pb.empty());
+	// Los cuadriláteros de b en el borde usan vértices de la celda de relleno:
+	// todos tienen que existir en a en el mismo lugar. (a puede tener alguno
+	// más, usado solo por sus propios cuadriláteros internos.)
 	size_t matched = 0;
-	for (const tp::Vec3 &p : pa) {
-		for (const tp::Vec3 &q : pb) {
+	for (const tp::Vec3 &q : pb) {
+		for (const tp::Vec3 &p : pa) {
 			if ((p - q).length() < 0.01) {
 				++matched;
 				break;
 			}
 		}
 	}
-	CHECK(matched == pa.size());
+	CHECK(matched == pb.size());
 
 	// Normales hacia afuera y triángulos en sentido horario vistos desde afuera.
 	size_t outward = 0, cw = 0, tris = 0;
@@ -391,7 +394,7 @@ void test_chunks() {
 	CHECK(hit.normal.dot(dir) > 0.5);
 
 	std::printf("chunks: %zu y %zu vértices, %d capas, %.1f ms por chunk, %zu/%zu vértices de borde iguales\n",
-			ma->terrain.vertex_count(), mb->terrain.vertex_count(), ma->layers, ms, matched, pa.size());
+			ma->terrain.vertex_count(), mb->terrain.vertex_count(), ma->layers, ms, matched, pb.size());
 }
 
 void test_local_drainage() {

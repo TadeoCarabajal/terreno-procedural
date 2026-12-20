@@ -59,7 +59,7 @@ void TerrainStreamer::estimate_bounds(Node &n) const {
 			hmax = std::max(hmax, h);
 		}
 	}
-	const double margin = 1.6 * source_->detail_amplitude(std::max(hmax, 0.0)) + 100.0;
+	const double margin = 1.6 * source_->detail_amplitude(std::max(hmax, 0.0)) + 100.0 + TerrainSource::MAX_FOOTHILL;
 	chunk_bounds(n.key, source_->radius(), hmin - margin, hmax + margin, n.bmin, n.bmax);
 }
 

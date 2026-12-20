@@ -1,5 +1,7 @@
 #include "tp/terrain_field.h"
 
+#include <array>
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -200,6 +202,38 @@ TerrainSource::TerrainSource(std::shared_ptr<const CubeSphere> grid, const Drain
 			2 * (q1 * q2 + q0 * q3), 1 - 2 * (q1 * q1 + q3 * q3), 2 * (q2 * q3 - q0 * q1),
 			2 * (q1 * q3 - q0 * q2), 2 * (q2 * q3 + q0 * q1), 1 - 2 * (q1 * q1 + q2 * q2) };
 		offset_[o] = Vec3(rng.next_double() * 256.0, rng.next_double() * 256.0, rng.next_double() * 256.0);
+	}
+
+	// Piedemonte: cerca de una montaña el terreno se levanta en colinas. Se
+	// propaga la altura de las montañas hacia afuera, perdiendo un quinto por
+	// anillo de celdas, y la diferencia con la altura propia da la amplitud.
+	{
+		std::vector<float> reach(n), next(n);
+		for (uint32_t c = 0; c < n; ++c) {
+			reach[c] = ocean_[c] ? 0.0f : std::max(base_height_[c], 0.0f);
+		}
+		for (int ring = 0; ring < 5; ++ring) {
+			for (uint32_t c = 0; c < n; ++c) {
+				float m = reach[c];
+				const auto &nb = g.neighbors(c);
+				for (uint8_t k = 0; k < nb.count; ++k) {
+					m = std::max(m, 0.8f * reach[nb.cell[k]]);
+				}
+				next[c] = m;
+			}
+			reach.swap(next);
+		}
+		foothill_.assign(n, 0.0f);
+		for (uint32_t c = 0; c < n; ++c) {
+			if (ocean_[c]) {
+				continue;
+			}
+			const double own = std::max(static_cast<double>(base_height_[c]), 0.0);
+			const double lift = std::max(0.0, static_cast<double>(reach[c]) - own);
+			// Más bajo cerca de la costa, para no levantar playas.
+			const double coast = smoothstep(5.0, 120.0, own);
+			foothill_[c] = static_cast<float>(std::min(MAX_FOOTHILL_AMP, 0.4 * lift) * coast);
+		}
 	}
 
 	min_base_ = 0.0;
@@ -404,11 +438,11 @@ void TerrainSource::gather_rivers(const Vec3 &center_dir, double radius_m, doubl
 			[](const RiverSegment &a, const RiverSegment &b) { return a.discharge < b.discharge; });
 }
 
-double TerrainSource::macro_height(const Vec3 &dir, float *rgb) const {
+double TerrainSource::macro_height(const Vec3 &dir, float *rgb, double *foothill) const {
 	const CubeSphere &g = *grid_;
 	const Vec3 u = dir.normalized();
 	const uint32_t c = g.locate(u);
-	double sw = 0.0, sh = 0.0, sr = 0.0, sg = 0.0, sb = 0.0;
+	double sw = 0.0, sh = 0.0, sr = 0.0, sg = 0.0, sb = 0.0, sf = 0.0;
 	auto add = [&](uint32_t cell) {
 		const double q = length2(u - g.center(cell)) * kernel_inv2_;
 		if (q >= 1.0) {
@@ -418,6 +452,7 @@ double TerrainSource::macro_height(const Vec3 &dir, float *rgb) const {
 		const double w = a * a * a;
 		sw += w;
 		sh += w * base_height_[cell];
+		sf += w * foothill_[cell];
 		if (rgb) {
 			sr += w * color_[cell * 3 + 0];
 			sg += w * color_[cell * 3 + 1];
@@ -436,7 +471,13 @@ double TerrainSource::macro_height(const Vec3 &dir, float *rgb) const {
 			rgb[1] = color_[c * 3 + 1];
 			rgb[2] = color_[c * 3 + 2];
 		}
+		if (foothill) {
+			*foothill = foothill_[c];
+		}
 		return base_height_[c];
+	}
+	if (foothill) {
+		*foothill = sf / sw;
 	}
 	if (rgb) {
 		rgb[0] = static_cast<float>(sr / sw);
@@ -478,11 +519,33 @@ double TerrainSource::smooth_height(const Vec3 &dir) const {
 	return base + detail(dir, base, 1250.0); // solo octavas de 2,5 km o más
 }
 
-double TerrainSource::detail(const Vec3 &dir, double macro_h, double voxel_m) const {
+double TerrainSource::foothills(const Vec3 &P, double amplitude, double voxel_m) const {
+	if (amplitude < 0.5) {
+		return 0.0;
+	}
+	// Lomas de unos 7 y 3 km con forma de domo (smoothstep del ruido) y una
+	// ondulación más chica. Siempre suma, para que el piedemonte quede alto.
+	auto octave = [&](double lambda, const Vec3 &off) {
+		return noise_.sample(P * (1.0 / lambda) + off);
+	};
+	double v = 0.2;
+	if (7000.0 >= 2.0 * voxel_m) {
+		v += 0.6 * smoothstep(-0.35, 0.4, octave(7000.0, Vec3(17.3, -40.1, 8.6)));
+	}
+	if (3000.0 >= 2.0 * voxel_m) {
+		v += 0.35 * smoothstep(-0.3, 0.45, octave(3000.0, Vec3(-23.8, 12.9, 61.2)));
+	}
+	if (1200.0 >= 2.0 * voxel_m) {
+		v += 0.15 * (0.5 + 0.5 * octave(1200.0, Vec3(5.5, 77.7, -31.4)));
+	}
+	return amplitude * v;
+}
+
+double TerrainSource::detail(const Vec3 &dir, double macro_h, double voxel_m, double *fine) const {
 	const double amplitude = detail_amplitude(macro_h);
 	const double mountains = smoothstep(600.0, 2500.0, macro_h);
 	const Vec3 P = dir * radius_;
-	double sum = 0.0;
+	double sum = 0.0, fine_sum = 0.0;
 	double amp = amplitude;
 	double lambda = 40000.0;
 	bool small_scales = false;
@@ -509,9 +572,13 @@ double TerrainSource::detail(const Vec3 &dir, double macro_h, double voxel_m) co
 				amp = 0.12 * amplitude + 2.0 * params_.detail_scale;
 			}
 			sum += amp * v;
+			fine_sum += amp * v;
 			amp *= 0.62; // rugosidad fractal (H ~ 0,7) en escalas chicas
 		}
 		lambda *= 0.5;
+	}
+	if (fine) {
+		*fine = fine_sum;
 	}
 	return sum;
 }
@@ -520,23 +587,34 @@ ColumnSample TerrainSource::column(const Vec3 &dir, double voxel_m, const std::v
 	ColumnSample out;
 	const Vec3 u = dir.normalized();
 	float rgb[3];
-	const double base = macro_height(u, rgb);
+	double foothill_amp = 0.0;
+	const double base = macro_height(u, rgb, &foothill_amp);
 	out.r = rgb[0];
 	out.g = rgb[1];
 	out.b = rgb[2];
-	const double natural = base + detail(u, base, voxel_m);
-	double h = natural;
 	const Vec3 P = u * radius_;
+	// El relieve se separa en una parte suave (macro, octavas grandes y
+	// piedemonte) y la ondulación fina. Los valles se excavan en la parte
+	// suave y la fina se vuelve a sumar con un peso que crece con la distancia
+	// al cauce: así el fondo del valle no queda artificialmente liso.
+	double fine = 0.0;
+	const double natural = base + detail(u, base, voxel_m, &fine) + foothills(P, foothill_amp, voxel_m);
+	double h = natural - fine; // parte suave
+	double fine_weight = 1.0, fine_limit = 1e4, fine_gain = 1.0; // ondulación fina en los valles
+	// Cauces que pasan por este punto: lecho y peso del perfil.
+	std::array<double, 8> beds{}, bed_weights{};
+	int bed_count = 0;
 
 	// Cota de la ondulación fina (escalas < 2,5 km) para el descarte rápido.
-	const double fine_bound = 2.7 * (0.12 * detail_amplitude(base) + 2.0 * params_.detail_scale);
+	const double fine_scale = 0.12 * detail_amplitude(base) + 2.0 * params_.detail_scale;
+	const double fine_bound = 2.7 * fine_scale;
 	for (const RiverSegment &seg : rivers) {
 		if (length2(P - seg.bound_center) > seg.bound_radius * seg.bound_radius) {
 			continue;
 		}
 		// Descarte rápido con una cota del ancho del valle: el desnivel hasta el
 		// fondo no supera el desnivel a la ribera ni la ondulación fina.
-		const double dh = std::max({ std::abs(h - seg.bank0), std::abs(h - seg.bank1), fine_bound + 60.0 }) + 5.0;
+		const double dh = std::max(std::abs(natural - seg.bank0), std::abs(natural - seg.bank1)) + fine_bound + 65.0;
 		const double reach = 1.6 * seg.valley_inner + 1.5 * seg.width +
 				1.5 * MAX_SIDE_FACTOR * std::clamp(dh / VALLEY_SLOPE, seg.valley_outer - seg.valley_inner, MAX_VALLEY_WALL);
 		const double rr = reach + seg.axis_radius;
@@ -579,21 +657,39 @@ ColumnSample TerrainSource::column(const Vec3 &dir, double voxel_m, const std::v
 		const double incision = (20.0 + 12.0 * std::pow(q_here, 0.35)) * (0.25 + 0.75 * fade);
 		const double bank = std::max(std::min(bank_line, smooth_here), smooth_here - incision);
 
-		// Fondo del valle: el nivel de la ribera con algo de la ondulación
-		// fina del terreno. Las laderas se ensanchan con el desnivel (pendiente
-		// media ~7°) y usan una curva suave en los dos extremos.
-		const double floor_level = bank + std::clamp(0.3 * (h - smooth_here), -2.0, 2.0);
+		// Fondo del valle al nivel de la ribera. Las laderas se ensanchan con el
+		// desnivel (pendiente media ~7°) y usan una curva suave en los dos
+		// extremos.
+		const double floor_level = bank;
 		const double wall = std::clamp(std::abs(h - floor_level) / VALLEY_SLOPE,
 									seg.valley_outer - seg.valley_inner, MAX_VALLEY_WALL) *
 				side_factor * std::clamp(1.0 + 0.8 * nl, 0.6, 1.5);
 		const double x = std::clamp((d_valley - inner) / wall, 0.0, 1.0);
 		const double t = x * x * x * (x * (x * 6.0 - 15.0) + 10.0); // smootherstep
 		const double influence = (1.0 - t) * fade;
+		const double carved = std::max(0.0, h - floor_level) * influence; // cuánto se excava acá
 		if (floor_level <= h) {
 			h += (floor_level - h) * influence;
 		} else if (h > 0.0) {
 			// Hondonadas dentro del valle: se rellenan apenas, sin formar diques.
 			h += (floor_level - h) * influence * 0.3;
+		}
+
+		// Ondulación fina dentro del valle: casi nula junto al cauce (la faja
+		// de meandros) y completa al llegar al borde del valle. Además se
+		// limita su altura cerca del río para no formar diques ni pozos.
+		if (influence > 0.0) {
+			const double belt = 0.4 * seg.meander_amp + 0.6 * seg.width;
+			const double away = std::max(0.0, d_valley - belt);
+			const double grow = 1.0 - std::exp(-away / (120.0 + 0.25 * (inner - belt)));
+			const double weight = 0.3 + 0.7 * grow;
+			const double limit = 3.0 + 0.2 * away;
+			// Con varios valles superpuestos manda el cauce más cercano.
+			fine_weight = std::min(fine_weight, 1.0 - influence * (1.0 - weight));
+			fine_limit = std::min(fine_limit, limit + (1.0 - influence) * 1e4);
+			// Donde se excavó mucho también se borró relieve grande, así que la
+			// ondulación vuelve más marcada (proporcional a lo excavado).
+			fine_gain = std::max(fine_gain, 1.0 + std::min(1.5, 0.05 * carved / fine_scale));
 		}
 
 		if (seg.channel && d_valley < seg.meander_amp + 1.5 * seg.width) {
@@ -616,15 +712,25 @@ ColumnSample TerrainSource::column(const Vec3 &dir, double voxel_m, const std::v
 			if (d_channel < half) {
 				const double k = d_channel / half;
 				const double q = 1.0 - k * k;
-				const double bed = bank - depth * q * q;
-				if (bed < h) {
-					h = bed;
+				const double w = q * q;
+				if (bed_count < static_cast<int>(beds.size())) {
+					beds[bed_count] = bank - depth * w;
+					bed_weights[bed_count] = w;
+					++bed_count;
 				}
 				out.wet = std::max(out.wet, static_cast<float>(std::min(1.0, 1.6 * q)));
 			}
 		}
 	}
-	out.height = h;
+	h += fine_limit * std::tanh(fine * fine_weight * fine_gain / fine_limit);
+	// El cauce se mezcla con el terreno con el mismo perfil suave: en el centro
+	// queda el lecho y en el borde el terreno tal cual, sin escalón aunque la
+	// ondulación fina deje la orilla más alta o más baja que la ribera.
+	double lowest = h;
+	for (int i = 0; i < bed_count; ++i) {
+		lowest = std::min(lowest, h + (beds[i] - h) * bed_weights[i]);
+	}
+	out.height = lowest;
 	return out;
 }
 

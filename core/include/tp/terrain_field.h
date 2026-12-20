@@ -116,7 +116,11 @@ public:
 	const std::vector<RiverCell> &river_cells() const { return rivers_; }
 
 	// Altura macro suavizada (m) y color de bioma en una dirección.
-	double macro_height(const Vec3 &dir, float *rgb = nullptr) const;
+	// foothill: amplitud de las colinas de piedemonte en ese punto (m).
+	double macro_height(const Vec3 &dir, float *rgb = nullptr, double *foothill = nullptr) const;
+	// Altura máxima que suman las colinas de piedemonte (m).
+	static constexpr double MAX_FOOTHILL_AMP = 450.0;
+	static constexpr double MAX_FOOTHILL = 1.3 * MAX_FOOTHILL_AMP;
 	// Amplitud del ruido de detalle para una altura macro (m).
 	double detail_amplitude(double macro_h) const;
 
@@ -143,7 +147,11 @@ private:
 	void build_rivers(const DrainageSimulator &drainage);
 	bool make_segment(uint32_t c, double voxel_m, RiverSegment &seg) const;
 	void make_profile(RiverSegment &seg) const;
-	double detail(const Vec3 &dir, double macro_h, double voxel_m) const;
+	// fine: si no es nulo, recibe solo la parte de escalas chicas (< 2,4 km),
+	// que también está incluida en el valor devuelto.
+	double detail(const Vec3 &dir, double macro_h, double voxel_m, double *fine = nullptr) const;
+	// Colinas de piedemonte: lomas redondeadas, siempre hacia arriba.
+	double foothills(const Vec3 &P, double amplitude, double voxel_m) const;
 	// Relieve sin las octavas chicas (escalas de 2,5 km o más).
 	double smooth_height(const Vec3 &dir) const;
 	double river_width(double q) const;
@@ -157,6 +165,7 @@ private:
 
 	std::vector<float> base_height_;
 	std::vector<float> color_; // rgb por celda
+	std::vector<float> foothill_; // amplitud de piedemonte por celda (m)
 	std::vector<uint8_t> biome_;
 	std::vector<uint8_t> ocean_;
 	std::vector<RiverCell> rivers_;
