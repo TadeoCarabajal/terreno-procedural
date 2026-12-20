@@ -488,6 +488,69 @@ void test_streamer() {
 
 } // namespace
 
+// Ediciones apiladas (un pozo hondo y una torre) a caballo del borde entre dos
+// chunks: las dos mallas tienen que llegar al fondo y a la cima, y coincidir
+// en el borde.
+void test_deep_edits() {
+	const tp::TerrainSource &src = *world().source;
+	const tp::Vec3 dir = src.find_spawn_direction();
+	tp::ChunkSettings cs;
+	const int depth = 17;
+	tp::ChunkKey a = key_at(dir, depth);
+	a.x &= ~1u;
+	tp::ChunkKey b = a;
+	b.x += 1;
+	double s0, t0, size;
+	tp::chunk_rect(a, s0, t0, size);
+	const double ds = size / cs.cells;
+	const double edge = s0 + size;
+	const double voxel = tp::chunk_voxel_size(src.radius(), depth, cs.cells);
+	// Punto del borde, en el medio del lado.
+	const tp::Vec3 on_edge = tp::CubeSphere::face_point(a.face, edge, t0 + 0.5 * size);
+	std::vector<tp::RiverSegment> rivers;
+	src.gather_rivers(on_edge, 200.0, voxel, rivers);
+	const double ground = src.column(on_edge, voxel, rivers).height;
+	const double r = 4.0;
+	for (int mode = 0; mode < 2; ++mode) {
+		const bool add = mode == 1;
+		tp::EditList edits;
+		const int steps = 12;
+		for (int i = 0; i < steps; ++i) {
+			const double h = ground + (add ? 1.0 : -1.0) * i * r;
+			edits.push_back(tp::TerrainEdit{ on_edge * (src.radius() + h), r, add });
+		}
+		const double target = ground + (add ? 1.0 : -1.0) * ((steps - 1) * r + r);
+		auto ma = tp::build_chunk(src, edits, a, cs);
+		auto mb = tp::build_chunk(src, edits, b, cs);
+		// Tiene que haber superficie en el fondo del pozo (o en la cima de la
+		// torre), en las dos mallas. (No se mira el vértice más extremo: los
+		// faldones del borde bajan unos vóxeles más.)
+		const tp::Vec3 tip = on_edge * (src.radius() + target);
+		for (const auto *m : { ma.get(), mb.get() }) {
+			double nearest = 1e300;
+			for (size_t i = 0; i < m->terrain.vertex_count(); ++i) {
+				const tp::Vec3 p = tp::Vec3(m->terrain.positions[i * 3], m->terrain.positions[i * 3 + 1], m->terrain.positions[i * 3 + 2]) + m->origin;
+				nearest = std::min(nearest, (p - tip).length());
+			}
+			std::printf("ediciones apiladas (%s, %.0f m): superficie a %.2f m del extremo\n", add ? "torre" : "pozo",
+					(add ? 1.0 : -1.0) * (target - ground), nearest);
+			CHECK(nearest < 1.5 * voxel);
+		}
+		const auto pa = boundary_points(*ma, edge - ds * 1.0001, edge);
+		const auto pb = boundary_points(*mb, edge - ds * 1.0001, edge);
+		size_t matched = 0;
+		for (const tp::Vec3 &q : pb) {
+			for (const tp::Vec3 &p : pa) {
+				if ((p - q).length() < 0.01) {
+					++matched;
+					break;
+				}
+			}
+		}
+		CHECK(!pb.empty() && matched == pb.size());
+	}
+}
+
 int main() {
 	test_grid();
 	test_noise_determinism();
@@ -496,6 +559,7 @@ int main() {
 	test_macro_continuity();
 	test_column_determinism();
 	test_chunks();
+	test_deep_edits();
 	test_local_drainage();
 	test_streamer();
 	if (failures) {

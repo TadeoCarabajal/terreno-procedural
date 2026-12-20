@@ -312,11 +312,10 @@ void TerrainStreamer::add_edit(const TerrainEdit &edit) {
 	const double R = source_->radius();
 	for (auto &r : roots_) {
 		for_each(*r, [&](Node &n) {
-			const double voxel = chunk_voxel_size(R, n.key.depth, settings_.chunk.cells);
-			if (edit.radius < 0.5 * voxel) {
-				return;
-			}
-			if (box_distance(edit.center, n.bmin, n.bmax) <= 1.2 * edit.radius + 2.0 * voxel) {
+			// Misma prueba que usa build_chunk: si la edición entra en la malla
+			// de un chunk, ese chunk se rearma (aunque su malla actual esté lejos,
+			// por ejemplo en el fondo de un pozo o en la punta de una torre).
+			if (edit_reaches_chunk(edit, n.key, R, settings_.chunk.cells)) {
 				++n.wanted;
 			}
 		});
