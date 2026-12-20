@@ -64,15 +64,20 @@ struct ColumnSample {
 // Tramo de río listo para medir distancias. Las posiciones están en metros
 // sobre la esfera de nivel del mar.
 struct RiverSegment {
-	static constexpr int POINTS = 13;
+	static constexpr int POINTS = 21;
 	uint32_t cell = 0;
 	std::array<Vec3, POINTS> p{};
 	std::array<double, POINTS> arc{}; // longitud acumulada
 	double length = 0.0;
 	Vec3 up; // normal media del tramo
+	// Por subtramo, precalculado: vector, 1/largo² y lado (unitario).
+	std::array<Vec3, POINTS - 1> ab{}, side{};
+	std::array<double, POINTS - 1> inv_len2{};
+	double axis_radius = 0.0; // radio del eje alrededor de bound_center
 	Vec3 bound_center;
 	double bound_radius = 0.0;
 	double discharge = 0.0; // m³/s
+	double discharge_down = 0.0; // caudal del tramo siguiente (m³/s)
 	double width = 0.0, depth = 0.0; // m
 	double bank0 = 0.0, bank1 = 0.0; // nivel de la ribera al inicio y al final (m)
 	double wander_amp = 0.0, wander_wavelength = 1.0;
@@ -80,6 +85,13 @@ struct RiverSegment {
 	double phase0 = 0.0, phase1 = 0.0, phase2 = 0.0;
 	double valley_inner = 0.0, valley_outer = 0.0; // m desde el eje
 	bool channel = false; // el cauce se excava a este nivel de detalle
+	bool source = false; // tramo de cabecera (sin afluentes): el valle nace de a poco
+	// Perfiles a lo largo del eje (PROFILE muestras parejas en longitud de
+	// arco): relieve suave y ruidos de variación. Varían en escalas de km, así
+	// que se precalculan por tramo en vez de evaluarlos en cada columna.
+	static constexpr int PROFILE = 81;
+	std::array<float, PROFILE> prof_smooth{}, prof_valley{}, prof_side{}, prof_wall{};
+	bool has_profile = false;
 };
 
 class TerrainSource {
@@ -130,7 +142,10 @@ public:
 private:
 	void build_rivers(const DrainageSimulator &drainage);
 	bool make_segment(uint32_t c, double voxel_m, RiverSegment &seg) const;
+	void make_profile(RiverSegment &seg) const;
 	double detail(const Vec3 &dir, double macro_h, double voxel_m) const;
+	// Relieve sin las octavas chicas (escalas de 2,5 km o más).
+	double smooth_height(const Vec3 &dir) const;
 	double river_width(double q) const;
 	double river_depth(double q) const;
 

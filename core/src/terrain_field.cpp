@@ -10,8 +10,9 @@ namespace {
 
 constexpr double PI = 3.14159265358979323846;
 constexpr double TAU = 2.0 * PI;
-constexpr double VALLEY_SLOPE = 0.35; // pendiente máxima de las laderas del valle
-constexpr double MAX_VALLEY_WALL = 2500.0; // m
+constexpr double VALLEY_SLOPE = 0.12; // pendiente media de las laderas del valle (~7°)
+constexpr double MAX_VALLEY_WALL = 4000.0; // m, antes de variar por lado
+constexpr double MAX_SIDE_FACTOR = 1.8; // asimetría máxima entre laderas
 
 inline double smoothstep(double e0, double e1, double x) {
 	const double t = std::clamp((x - e0) / (e1 - e0), 0.0, 1.0);
@@ -82,26 +83,62 @@ double meander_offset(const RiverSegment &seg, double s) {
 
 // Proyección de P sobre el eje del tramo: longitud de arco s y distancia
 // lateral con signo. Devuelve el cuadrado de la distancia al eje.
-double project(const RiverSegment &seg, const Vec3 &P, double &s, double &lateral) {
-	double best = std::numeric_limits<double>::max();
-	for (int k = 0; k + 1 < RiverSegment::POINTS; ++k) {
-		const Vec3 a = seg.p[k];
-		const Vec3 ab = seg.p[k + 1] - a;
-		const double len2 = std::max(1e-9, length2(ab));
-		const double u = std::clamp((P - a).dot(ab) / len2, 0.0, 1.0);
-		const Vec3 q = a + ab * u;
-		const double d2 = length2(P - q);
-		if (d2 < best) {
-			best = d2;
-			s = seg.arc[k] + u * (seg.arc[k + 1] - seg.arc[k]);
-			// Distancia real con el signo del lado: si la proyección cae en un
-			// extremo, la distancia no es solo la perpendicular (si no, el cauce
-			// se prolongaría en línea recta más allá del tramo).
-			const Vec3 side = ab.cross(seg.up);
-			lateral = (P - q).dot(side) >= 0.0 ? std::sqrt(d2) : -std::sqrt(d2);
+double project(const RiverSegment &seg, const Vec3 &P, double &s, double &lateral, Vec3 *axis = nullptr,
+		Vec3 *side_out = nullptr, double max_distance = std::numeric_limits<double>::max()) {
+	constexpr int SEGS = RiverSegment::POINTS - 1;
+	double dist[SEGS], arc[SEGS];
+	Vec3 foot[SEGS];
+	double best2 = std::numeric_limits<double>::max();
+	int kb = 0;
+	for (int k = 0; k < SEGS; ++k) {
+		const Vec3 &a = seg.p[k];
+		const Vec3 &ab = seg.ab[k];
+		const double u = std::clamp((P - a).dot(ab) * seg.inv_len2[k], 0.0, 1.0);
+		foot[k] = a + ab * u;
+		dist[k] = length2(P - foot[k]); // al cuadrado por ahora
+		arc[k] = seg.arc[k] + u * (seg.arc[k + 1] - seg.arc[k]);
+		if (dist[k] < best2) {
+			best2 = dist[k];
+			kb = k;
 		}
 	}
-	return best;
+	const double best = std::sqrt(best2);
+	if (best >= max_distance) {
+		return best * best;
+	}
+	const Vec3 *sides = seg.side.data();
+	// Distancia real con el signo del lado: si la proyección cae en un
+	// extremo, la distancia no es solo la perpendicular (si no, el cauce se
+	// prolongaría en línea recta más allá del tramo).
+	lateral = (P - foot[kb]).dot(sides[kb]) >= 0.0 ? best : -best;
+	// La longitud de arco y el punto del eje se promedian con pesos suaves
+	// entre los subtramos más cercanos: en el lado de adentro de una curva el
+	// más cercano cambia de golpe y eso dejaba costuras lejos del eje.
+	const double tau = 5.0 + 0.5 * best;
+	double sw = 0.0, ss = 0.0;
+	Vec3 sa, sd;
+	const double limit2 = (best + tau) * (best + tau);
+	for (int k = 0; k < SEGS; ++k) {
+		if (dist[k] >= limit2) {
+			continue;
+		}
+		const double w = 1.0 - (std::sqrt(dist[k]) - best) / tau;
+		if (w <= 0.0) {
+			continue;
+		}
+		sw += w;
+		ss += w * arc[k];
+		sa += foot[k] * w;
+		sd += sides[k] * w;
+	}
+	s = ss / sw;
+	if (axis) {
+		*axis = sa / sw;
+	}
+	if (side_out) {
+		*side_out = sd.normalized();
+	}
+	return best * best;
 }
 
 // Distancia a una curva desplazada lateralmente por offset(s):
@@ -226,7 +263,7 @@ void TerrainSource::build_rivers(const DrainageSimulator &drainage) {
 		RiverSegment seg;
 		if (make_segment(c, 0.0, seg)) {
 			max_valley_ = std::max(max_valley_, seg.valley_outer);
-			max_reach_ = std::max(max_reach_, seg.valley_inner + MAX_VALLEY_WALL + seg.wander_amp);
+			max_reach_ = std::max(max_reach_, 1.6 * seg.valley_inner + 1.5 * seg.width + 1.5 * MAX_SIDE_FACTOR * MAX_VALLEY_WALL + seg.wander_amp);
 		}
 	}
 }
@@ -273,11 +310,14 @@ bool TerrainSource::make_segment(uint32_t c, double voxel_m, RiverSegment &seg) 
 				0.5;
 		seg.p[k] = v.normalized() * radius_;
 	}
-	seg.arc[0] = 0.0;
-	for (int k = 1; k < RiverSegment::POINTS; ++k) {
-		seg.arc[k] = seg.arc[k - 1] + (seg.p[k] - seg.p[k - 1]).length();
-	}
-	seg.length = seg.arc[RiverSegment::POINTS - 1];
+	auto measure = [&seg]() {
+		seg.arc[0] = 0.0;
+		for (int k = 1; k < RiverSegment::POINTS; ++k) {
+			seg.arc[k] = seg.arc[k - 1] + (seg.p[k] - seg.p[k - 1]).length();
+		}
+		seg.length = seg.arc[RiverSegment::POINTS - 1];
+	};
+	measure();
 	seg.up = (p1 + p2).normalized();
 
 	seg.wander_wavelength = seg.length / 1.2;
@@ -285,6 +325,25 @@ bool TerrainSource::make_segment(uint32_t c, double voxel_m, RiverSegment &seg) 
 	seg.phase0 = TAU * hash01(params_.seed, c, 2);
 	seg.phase1 = TAU * hash01(params_.seed, c, 3);
 	seg.phase2 = TAU * hash01(params_.seed, c, 4);
+
+	// El desvío amplio se incorpora a la geometría del eje (y no como un
+	// corrimiento según la longitud de arco), así la distancia al eje es
+	// continua también lejos de él, en las curvas.
+	std::array<Vec3, RiverSegment::POINTS> moved = seg.p;
+	for (int k = 1; k + 1 < RiverSegment::POINTS; ++k) {
+		const Vec3 tangent = seg.p[k + 1] - seg.p[k - 1];
+		const Vec3 side = tangent.cross(seg.up).normalized();
+		moved[k] = (seg.p[k] + side * wander_offset(seg, seg.arc[k])).normalized() * radius_;
+	}
+	seg.p = moved;
+	measure();
+	for (int k = 0; k + 1 < RiverSegment::POINTS; ++k) {
+		seg.ab[k] = seg.p[k + 1] - seg.p[k];
+		seg.inv_len2[k] = 1.0 / std::max(1e-9, length2(seg.ab[k]));
+		seg.side[k] = seg.ab[k].cross(seg.up).normalized();
+	}
+	seg.source = rc.main_donor == DrainageSimulator::NO_CELL;
+	seg.discharge_down = ocean_[r] ? q : std::max(q, static_cast<double>(rivers_[r].discharge));
 
 	seg.bank0 = rc.bank;
 	seg.bank1 = ocean_[r] ? 0.0 : rivers_[r].bank;
@@ -295,7 +354,8 @@ bool TerrainSource::make_segment(uint32_t c, double voxel_m, RiverSegment &seg) 
 	for (const Vec3 &pt : seg.p) {
 		br = std::max(br, (pt - seg.bound_center).length());
 	}
-	seg.bound_radius = br + seg.valley_inner + MAX_VALLEY_WALL + seg.wander_amp;
+	seg.axis_radius = br;
+	seg.bound_radius = br + 1.6 * seg.valley_inner + 1.5 * seg.width + 1.5 * MAX_SIDE_FACTOR * MAX_VALLEY_WALL;
 	return true;
 }
 
@@ -324,6 +384,7 @@ void TerrainSource::gather_rivers(const Vec3 &center_dir, double radius_m, doubl
 		RiverSegment seg;
 		if (make_segment(c, voxel_m, seg)) {
 			if ((seg.bound_center - cpos).length() <= seg.bound_radius + radius_m) {
+				make_profile(seg);
 				out.push_back(seg);
 			}
 		}
@@ -385,6 +446,38 @@ double TerrainSource::macro_height(const Vec3 &dir, float *rgb) const {
 	return sh / sw;
 }
 
+namespace {
+inline double profile_at(const std::array<float, RiverSegment::PROFILE> &a, double s, double length) {
+	const double x = std::clamp(s / std::max(length, 1e-9), 0.0, 1.0) * (RiverSegment::PROFILE - 1);
+	const int i = std::min(static_cast<int>(x), RiverSegment::PROFILE - 2);
+	const double f = x - i;
+	return a[i] + (a[i + 1] - a[i]) * f;
+}
+} // namespace
+
+void TerrainSource::make_profile(RiverSegment &seg) const {
+	int k = 0;
+	for (int i = 0; i < RiverSegment::PROFILE; ++i) {
+		const double s = seg.length * i / (RiverSegment::PROFILE - 1);
+		while (k + 2 < RiverSegment::POINTS && seg.arc[k + 1] < s) {
+			++k;
+		}
+		const double span = std::max(1e-9, seg.arc[k + 1] - seg.arc[k]);
+		const double f = std::clamp((s - seg.arc[k]) / span, 0.0, 1.0);
+		const Vec3 c = seg.p[k] + (seg.p[k + 1] - seg.p[k]) * f;
+		seg.prof_smooth[i] = static_cast<float>(smooth_height(c.normalized()));
+		seg.prof_valley[i] = static_cast<float>(noise_.sample(c * (1.0 / 3000.0) + Vec3(-7.9, 21.4, 3.3)));
+		seg.prof_side[i] = static_cast<float>(noise_.sample(c * (1.0 / 5000.0) + Vec3(13.1, -2.7, 44.6)));
+		seg.prof_wall[i] = static_cast<float>(noise_.sample(c * (1.0 / 1700.0) + Vec3(4.4, -15.2, 9.8)));
+	}
+	seg.has_profile = true;
+}
+
+double TerrainSource::smooth_height(const Vec3 &dir) const {
+	const double base = macro_height(dir);
+	return base + detail(dir, base, 1250.0); // solo octavas de 2,5 km o más
+}
+
 double TerrainSource::detail(const Vec3 &dir, double macro_h, double voxel_m) const {
 	const double amplitude = detail_amplitude(macro_h);
 	const double mountains = smoothstep(600.0, 2500.0, macro_h);
@@ -435,44 +528,99 @@ ColumnSample TerrainSource::column(const Vec3 &dir, double voxel_m, const std::v
 	double h = natural;
 	const Vec3 P = u * radius_;
 
+	// Cota de la ondulación fina (escalas < 2,5 km) para el descarte rápido.
+	const double fine_bound = 2.7 * (0.12 * detail_amplitude(base) + 2.0 * params_.detail_scale);
 	for (const RiverSegment &seg : rivers) {
 		if (length2(P - seg.bound_center) > seg.bound_radius * seg.bound_radius) {
 			continue;
 		}
-		double s = 0.0, lateral = 0.0;
-		project(seg, P, s, lateral);
-		double wander = 0.0;
-		const double d_valley = offset_distance(s, lateral, [&](double x) { return wander_offset(seg, x); }, wander);
-		if (d_valley >= seg.valley_inner + MAX_VALLEY_WALL) {
+		// Descarte rápido con una cota del ancho del valle: el desnivel hasta el
+		// fondo no supera el desnivel a la ribera ni la ondulación fina.
+		const double dh = std::max({ std::abs(h - seg.bank0), std::abs(h - seg.bank1), fine_bound + 60.0 }) + 5.0;
+		const double reach = 1.6 * seg.valley_inner + 1.5 * seg.width +
+				1.5 * MAX_SIDE_FACTOR * std::clamp(dh / VALLEY_SLOPE, seg.valley_outer - seg.valley_inner, MAX_VALLEY_WALL);
+		const double rr = reach + seg.axis_radius;
+		if (length2(P - seg.bound_center) >= rr * rr) {
 			continue;
 		}
-		const double bank = seg.bank0 + (seg.bank1 - seg.bank0) * std::clamp(s / seg.length, 0.0, 1.0);
-
-		// Llanura de inundación: el relieve tiende al nivel de la ribera. Las
-		// laderas del valle se ensanchan con el desnivel para no pasar de ~20°.
-		// Si el terreno está por debajo del río solo se levanta cerca del
-		// cauce, y nunca en el mar (los ríos no forman diques en el océano).
-		const double wall = std::clamp(std::abs(h - bank) / VALLEY_SLOPE, seg.valley_outer - seg.valley_inner, MAX_VALLEY_WALL);
-		double t = smoothstep(seg.valley_inner, seg.valley_inner + wall, d_valley);
-		if (h < bank) {
-			const double levee = smoothstep(seg.width, 2.5 * seg.width + seg.meander_amp, d_valley);
-			t = std::max({ t, levee, smoothstep(0.0, -30.0, h) });
+		double s = 0.0, lateral = 0.0;
+		Vec3 axis, side;
+		if (project(seg, P, s, lateral, &axis, &side, reach) >= reach * reach) {
+			continue;
 		}
-		h = bank + (h - bank) * t;
+		const double d_valley = std::abs(lateral);
+		const double lat2 = lateral;
+		const Vec3 centre = axis; // punto del eje del valle (m)
 
-		if (seg.channel) {
-			const double lat2 = lateral - wander;
-			double off = 0.0;
-			const double d_channel =
-					offset_distance(s, lat2, [&](double x) { return meander_offset(seg, x); }, off);
-			const double half = 0.5 * seg.width;
+		// Variaciones suaves a lo largo del río, tomadas de ruido 3D sobre el
+		// eje: así son continuas entre tramos. Ancho del cauce, ancho del fondo
+		// del valle y asimetría entre las dos laderas.
+		const double nv = profile_at(seg.prof_valley, s, seg.length);
+		const double na = profile_at(seg.prof_side, s, seg.length);
+		const double nl = profile_at(seg.prof_wall, s, seg.length);
+		const double inner = std::max(seg.meander_amp + 1.5 * seg.width, seg.valley_inner * std::clamp(0.8 + 1.0 * nv, 0.5, 1.6));
+		const double perp = (P - centre).dot(side);
+		const double side_factor = std::clamp(1.0 + 1.2 * na * std::tanh(perp / 150.0), 0.45, MAX_SIDE_FACTOR);
+		if (d_valley >= inner + MAX_VALLEY_WALL * side_factor * 1.5) {
+			continue;
+		}
+		// En la cabecera el valle y el cauce nacen de a poco.
+		const double fade = seg.source ? smoothstep(0.0, 0.7 * seg.length, s) : 1.0;
+
+		// Nivel de la ribera: baja de una celda a la siguiente, pero nunca queda
+		// por encima del relieve suave del lugar. Así el río no corre sobre un
+		// terraplén cuando el terreno de alrededor es más bajo.
+		const double bank_line = seg.bank0 + (seg.bank1 - seg.bank0) * std::clamp(s / seg.length, 0.0, 1.0);
+		const double smooth_here = profile_at(seg.prof_smooth, s, seg.length);
+		// Un río chico no labra un cañón: la incisión máxima crece con el caudal.
+		// Cerca de la confluencia se acerca a la del río que lo recibe, para que
+		// los afluentes no queden colgados sobre el valle principal.
+		const double q_here = seg.discharge + (seg.discharge_down - seg.discharge) * smoothstep(0.5 * seg.length, seg.length, s);
+		const double incision = (20.0 + 12.0 * std::pow(q_here, 0.35)) * (0.25 + 0.75 * fade);
+		const double bank = std::max(std::min(bank_line, smooth_here), smooth_here - incision);
+
+		// Fondo del valle: el nivel de la ribera con algo de la ondulación
+		// fina del terreno. Las laderas se ensanchan con el desnivel (pendiente
+		// media ~7°) y usan una curva suave en los dos extremos.
+		const double floor_level = bank + std::clamp(0.3 * (h - smooth_here), -2.0, 2.0);
+		const double wall = std::clamp(std::abs(h - floor_level) / VALLEY_SLOPE,
+									seg.valley_outer - seg.valley_inner, MAX_VALLEY_WALL) *
+				side_factor * std::clamp(1.0 + 0.8 * nl, 0.6, 1.5);
+		const double x = std::clamp((d_valley - inner) / wall, 0.0, 1.0);
+		const double t = x * x * x * (x * (x * 6.0 - 15.0) + 10.0); // smootherstep
+		const double influence = (1.0 - t) * fade;
+		if (floor_level <= h) {
+			h += (floor_level - h) * influence;
+		} else if (h > 0.0) {
+			// Hondonadas dentro del valle: se rellenan apenas, sin formar diques.
+			h += (floor_level - h) * influence * 0.3;
+		}
+
+		if (seg.channel && d_valley < seg.meander_amp + 1.5 * seg.width) {
+			// Ancho y profundidad del cauce varían a lo largo del río.
+			// Primero una sola evaluación del meandro: |lat - off| es a lo sumo
+			// ~2,5 veces la distancia real (pendiente máxima de la onda), así que
+			// si está lejos no hace falta la corrección por pendiente.
+			const double off0 = meander_offset(seg, s);
+			const double half_max = 0.6 * 1.5 * seg.width;
+			if (std::abs(lat2 - off0) >= 2.5 * half_max) {
+				continue;
+			}
+			const double nw = noise_.sample(centre * (1.0 / (8.0 * seg.width + 400.0)) + Vec3(31.7, 5.3, -12.1));
+			const double width = seg.width * std::clamp(1.0 + 0.8 * nw, 0.6, 1.5);
+			const double depth = seg.depth * std::clamp(1.0 + 0.6 * nw, 0.7, 1.35) * (0.3 + 0.7 * fade);
+			const double slope = (meander_offset(seg, s + 1.0) - meander_offset(seg, s - 1.0)) * 0.5;
+			const double d_channel = std::abs(lat2 - off0) / std::sqrt(1.0 + slope * slope);
+			// Barrancas suaves: el perfil (1 - k²)² no tiene escalón en el borde.
+			const double half = 0.6 * width;
 			if (d_channel < half) {
 				const double k = d_channel / half;
-				const double bed = bank - seg.depth * (1.0 - k * k);
+				const double q = 1.0 - k * k;
+				const double bed = bank - depth * q * q;
 				if (bed < h) {
 					h = bed;
 				}
-				out.wet = std::max(out.wet, static_cast<float>(1.0 - k * k * k * k));
+				out.wet = std::max(out.wet, static_cast<float>(std::min(1.0, 1.6 * q)));
 			}
 		}
 	}
@@ -495,14 +643,13 @@ bool TerrainSource::touches_river(const Vec3 &center, double radius) const {
 		}
 		double s = 0.0, lateral = 0.0;
 		project(seg, P, s, lateral);
-		double wander = 0.0, off = 0.0;
-		offset_distance(s, lateral, [&](double x) { return wander_offset(seg, x); }, wander);
-		const double d =
-				offset_distance(s, lateral - wander, [&](double x) { return meander_offset(seg, x); }, off);
-		if (d > 0.5 * seg.width + radius) {
+		double off = 0.0;
+		const double d = offset_distance(s, lateral, [&](double x) { return meander_offset(seg, x); }, off);
+		if (d > 0.9 * seg.width + radius) {
 			continue;
 		}
-		const double bank = seg.bank0 + (seg.bank1 - seg.bank0) * std::clamp(s / seg.length, 0.0, 1.0);
+		const double bank_line = seg.bank0 + (seg.bank1 - seg.bank0) * std::clamp(s / seg.length, 0.0, 1.0);
+		const double bank = std::min(bank_line, smooth_height(dir));
 		const double altitude = r - radius_;
 		if (altitude - radius < bank + 2.0 && altitude + radius > bank - seg.depth - 2.0) {
 			return true;
