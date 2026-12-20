@@ -44,6 +44,10 @@ public:
 		return static_cast<uint32_t>(face * n_ * n_ + j * n_ + i);
 	}
 
+	// Cara y coordenadas de grilla continuas s, t en [-1, 1] de una dirección
+	// (no hace falta normalizar). Inversa de face_point().
+	static void face_coords(const Vec3 &direction, int &face, double &s, double &t);
+
 	// Dirección (esfera unitaria) para una cara y coordenadas de grilla
 	// continuas s, t en [-1, 1] (pueden salir un poco del rango).
 	static Vec3 face_point(int face, double s, double t);

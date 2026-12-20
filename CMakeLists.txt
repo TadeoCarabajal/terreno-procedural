@@ -16,7 +16,13 @@ add_library(tp_core STATIC
   core/src/drainage.cpp
   core/src/maps.cpp
   core/src/climate.cpp
+  core/src/terrain_field.cpp
+  core/src/chunk_mesher.cpp
+  core/src/terrain_streamer.cpp
+  core/src/thread_pool.cpp
 )
+find_package(Threads REQUIRED)
+target_link_libraries(tp_core PUBLIC Threads::Threads)
 target_include_directories(tp_core PUBLIC core/include)
 if(MSVC)
   target_compile_options(tp_core PRIVATE /W4 /utf-8)

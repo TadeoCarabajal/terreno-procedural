@@ -1,6 +1,8 @@
 extends SceneTree
 ## Prueba rápida de la GDExtension sin abrir el editor:
 ##   godot --headless --path project -s res://tests/smoke_test.gd
+## Genera un planeta chico, revisa mapas y clima, y después carga el terreno
+## 3D, tira un rayo, excava y prueba el origen flotante.
 
 func _init() -> void:
 	var gen := PlanetGenerator.new()
@@ -36,5 +38,69 @@ func _init() -> void:
 	gen.regenerate_climate()
 	ok = ok and gen.get_stats().land_temperature_c < stats.land_temperature_c
 	img.save_png("user://smoke_relief.png")
+	_ok = ok
+	_start_terrain(gen)
+
+
+# --- Terreno 3D (paso 3): se prueba cuadro a cuadro en _process. ---
+
+var _ok := true
+var _terrain: PlanetTerrain
+var _focus: Node3D
+var _frames := 0
+var _phase := 0
+
+
+func _start_terrain(gen: PlanetGenerator) -> void:
+	_focus = Node3D.new()
+	_focus.name = "Focus"
+	root.add_child(_focus)
+	_terrain = PlanetTerrain.new()
+	_terrain.max_depth = 15
+	root.add_child(_terrain)
+	_terrain.focus_path = _terrain.get_path_to(_focus)
+	_terrain.generator = gen
+	_terrain.start()
+	_focus.position = Vector3(0, 30, 0)
+
+
+func _process(_delta: float) -> bool:
+	if _terrain == null:
+		return false
+	_frames += 1
+	if _frames > 3000:
+		print("El terreno no terminó de cargar: ", _terrain.get_stats())
+		_finish(false)
+		return true
+	if not _terrain.is_idle():
+		return false
+	match _phase:
+		0:
+			var st: Dictionary = _terrain.get_stats()
+			print("Terreno cargado en %d cuadros: %s" % [_frames, st])
+			_ok = _ok and st.visible > 10 and st.deepest == 15
+			_ok = _ok and _terrain.is_ready_at(Vector3(0, 30, 0))
+			var hit: Dictionary = _terrain.raycast(Vector3(0, 30, 0), Vector3.DOWN, 500.0)
+			print("Rayo hacia abajo: ", hit)
+			_ok = _ok and hit.hit and hit.normal.y > 0.3
+			var res: Dictionary = _terrain.edit(hit.position, 20.0, false)
+			print("Edición: ", res)
+			var after: Dictionary = _terrain.raycast(Vector3(0, 30, 0), Vector3.DOWN, 500.0)
+			_ok = _ok and after.hit and after.distance > hit.distance + 10.0
+			_phase = 1
+		1:
+			# Origen flotante: al alejarse el foco, el origen se mueve con él.
+			_focus.position = Vector3(3000, 30, 0)
+			_phase = 2
+		2:
+			var st2: Dictionary = _terrain.get_stats()
+			print("Después de moverse 3 km: ", st2, " foco en ", _focus.position)
+			_ok = _ok and st2.rebases >= 1 and _focus.position.length() < 100.0
+			_finish(_ok)
+	return false
+
+
+func _finish(ok: bool) -> void:
+	_terrain.stop()
 	print("SMOKE TEST ", "OK" if ok else "FALLÓ")
 	quit(0 if ok else 1)

@@ -4,6 +4,13 @@
 #include "tp/cube_sphere.h"
 #include "tp/drainage.h"
 #include "tp/noise.h"
+#include "tp/chunk_mesher.h"
+#include "tp/terrain_field.h"
+#include "tp/terrain_streamer.h"
+
+#include <chrono>
+#include <memory>
+#include <thread>
 
 #include <cmath>
 #include <cstdio>
@@ -203,6 +210,282 @@ void test_climate() {
 			outflow);
 }
 
+
+// Planeta chico compartido por las pruebas del paso 3.
+struct World {
+	std::shared_ptr<tp::CubeSphere> grid;
+	std::unique_ptr<tp::DrainageSimulator> sim;
+	std::unique_ptr<tp::ClimateSimulator> climate;
+	std::shared_ptr<tp::TerrainSource> source;
+};
+
+World &world() {
+	static World w = [] {
+		World x;
+		x.grid = std::make_shared<tp::CubeSphere>(64, 6371000.0);
+		tp::DrainageParams params;
+		params.seed = 3;
+		params.iterations = 60;
+		x.sim = std::make_unique<tp::DrainageSimulator>(*x.grid, params);
+		x.sim->generate();
+		tp::ClimateParams cp;
+		cp.seed = 3;
+		x.climate = std::make_unique<tp::ClimateSimulator>(*x.sim, cp);
+		x.climate->generate();
+		x.climate->apply_to_drainage(*x.sim);
+		tp::TerrainParams tparams;
+		tparams.seed = 3;
+		x.source = std::make_shared<tp::TerrainSource>(x.grid, *x.sim, x.climate.get(), tparams);
+		return x;
+	}();
+	return w;
+}
+
+// Clave del chunk de profundidad depth que contiene una dirección.
+tp::ChunkKey key_at(const tp::Vec3 &dir, int depth) {
+	int face;
+	double s, t;
+	tp::CubeSphere::face_coords(dir, face, s, t);
+	tp::ChunkKey k;
+	k.face = static_cast<uint8_t>(face);
+	k.depth = static_cast<uint8_t>(depth);
+	const double n = static_cast<double>(1u << depth);
+	k.x = static_cast<uint32_t>(std::min(n - 1, std::floor((s + 1.0) * 0.5 * n)));
+	k.y = static_cast<uint32_t>(std::min(n - 1, std::floor((t + 1.0) * 0.5 * n)));
+	return k;
+}
+
+void test_macro_continuity() {
+	const tp::TerrainSource &src = *world().source;
+	tp::Pcg32 rng(11);
+	double worst = 0.0;
+	for (int i = 0; i < 20000; ++i) {
+		tp::Vec3 p(rng.next_double() * 2 - 1, rng.next_double() * 2 - 1, rng.next_double() * 2 - 1);
+		if (i % 2 == 0) {
+			// La mitad cerca de una arista del cubo, donde cambian las caras.
+			p.x = (p.x >= 0 ? 1.0 : -1.0) * std::max(std::abs(p.x), std::abs(p.y));
+			p.y = (p.y >= 0 ? 1.0 : -1.0) * std::abs(p.x) * (1.0 - 1e-7 * rng.next_double());
+		}
+		const tp::Vec3 a = p.normalized();
+		const tp::Vec3 b = (a + tp::Vec3(1e-7, -1e-7, 1e-7)).normalized(); // ~1 m
+		worst = std::max(worst, std::abs(src.macro_height(a) - src.macro_height(b)));
+	}
+	// Con 1 m de paso y pendientes macro de pocos %, un salto se notaría.
+	CHECK(worst < 0.5);
+	std::printf("relieve macro: salto máximo en 1 m = %.4f m\n", worst);
+}
+
+void test_column_determinism() {
+	const tp::TerrainSource &src = *world().source;
+	const tp::Vec3 dir = src.find_spawn_direction();
+	std::vector<tp::RiverSegment> small, big;
+	src.gather_rivers(dir, 50.0, 1.2, small);
+	src.gather_rivers((dir + tp::Vec3(0.001, 0, 0)).normalized(), 20000.0, 1.2, big);
+	CHECK(!small.empty());
+	tp::Pcg32 rng(5);
+	for (int i = 0; i < 200; ++i) {
+		const tp::Vec3 d = (dir + tp::Vec3(rng.next_double() - 0.5, rng.next_double() - 0.5, rng.next_double() - 0.5) * 1e-5).normalized();
+		CHECK(src.column(d, 1.2, small).height == src.column(d, 1.2, big).height);
+	}
+	// En el centro de la celda de partida pasa el río: hay cauce.
+	CHECK(src.column(dir, 1.2, small).wet > 0.5f);
+	CHECK(src.touches_river(dir * (src.radius() + src.column(dir, 1.2, small).height), 3.0));
+}
+
+std::vector<tp::Vec3> boundary_points(const tp::ChunkMesh &m, double s_lo, double s_hi) {
+	std::vector<tp::Vec3> out;
+	for (size_t i = 0; i < m.terrain.vertex_count(); ++i) {
+		const tp::Vec3 p = tp::Vec3(m.terrain.positions[i * 3], m.terrain.positions[i * 3 + 1], m.terrain.positions[i * 3 + 2]) + m.origin;
+		int face;
+		double s, t;
+		tp::CubeSphere::face_coords(p, face, s, t);
+		if (face == m.key.face && s >= s_lo && s <= s_hi) {
+			out.push_back(p);
+		}
+	}
+	return out;
+}
+
+void test_chunks() {
+	const tp::TerrainSource &src = *world().source;
+	const tp::Vec3 dir = src.find_spawn_direction();
+	tp::ChunkSettings cs;
+	const int depth = 15;
+	tp::ChunkKey a = key_at(dir, depth);
+	a.x &= ~1u; // que b quede a la derecha dentro de la misma cara
+	tp::ChunkKey b = a;
+	b.x += 1;
+	const tp::EditList none;
+	auto t0 = std::chrono::steady_clock::now();
+	auto ma = tp::build_chunk(src, none, a, cs);
+	auto mb = tp::build_chunk(src, none, b, cs);
+	const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 2;
+	CHECK(!ma->terrain.empty() && !mb->terrain.empty());
+
+	// Sin rendijas: los vértices de la franja compartida (última celda de a,
+	// primera celda de relleno de b) son los mismos en los dos chunks.
+	double s0, t0r, size;
+	tp::chunk_rect(a, s0, t0r, size);
+	const double ds = size / cs.cells;
+	const double edge = s0 + size;
+	const auto pa = boundary_points(*ma, edge - ds * 1.0001, edge);
+	const auto pb = boundary_points(*mb, edge - ds * 1.0001, edge);
+	CHECK(!pa.empty() && !pb.empty());
+	// Los cuadriláteros de b en el borde usan vértices de la celda de relleno:
+	// todos tienen que existir en a en el mismo lugar. (a puede tener alguno
+	// más, usado solo por sus propios cuadriláteros internos.)
+	size_t matched = 0;
+	for (const tp::Vec3 &q : pb) {
+		for (const tp::Vec3 &p : pa) {
+			if ((p - q).length() < 0.01) {
+				++matched;
+				break;
+			}
+		}
+	}
+	CHECK(matched == pb.size());
+
+	// Normales hacia afuera y triángulos en sentido horario vistos desde afuera.
+	size_t outward = 0, cw = 0, tris = 0;
+	const tp::MeshBuffers &m = ma->terrain;
+	for (size_t i = 0; i < m.vertex_count(); ++i) {
+		const tp::Vec3 p = tp::Vec3(m.positions[i * 3], m.positions[i * 3 + 1], m.positions[i * 3 + 2]) + ma->origin;
+		const tp::Vec3 n(m.normals[i * 3], m.normals[i * 3 + 1], m.normals[i * 3 + 2]);
+		outward += n.dot(p.normalized()) > 0.0 ? 1 : 0;
+	}
+	for (size_t t = 0; t + 2 < m.indices.size(); t += 3) {
+		auto P = [&](uint32_t i) { return tp::Vec3(m.positions[i * 3], m.positions[i * 3 + 1], m.positions[i * 3 + 2]); };
+		const tp::Vec3 A = P(m.indices[t]), B = P(m.indices[t + 1]), Cc = P(m.indices[t + 2]);
+		const tp::Vec3 g = (B - A).cross(Cc - A);
+		if (g.length() < 1e-9) {
+			continue;
+		}
+		++tris;
+		cw += g.dot((A + ma->origin).normalized()) < 0.0 ? 1 : 0;
+	}
+	// Los faldones son de doble cara: la mitad de sus triángulos quedan al revés.
+	CHECK(outward > m.vertex_count() * 9 / 10);
+	CHECK(cw > tris * 3 / 4);
+
+	// Excavar en el centro del chunk baja la superficie ahí.
+	std::vector<tp::RiverSegment> rivers;
+	const double fine = tp::chunk_voxel_size(src.radius(), 17, cs.cells);
+	src.gather_rivers(dir, 100.0, fine, rivers);
+	const tp::Vec3 surface = dir * (src.radius() + src.column(dir, fine, rivers).height);
+	tp::EditList edits = { tp::TerrainEdit{ surface, 6.0, false } };
+	tp::ChunkKey kc = key_at(dir, 17); // vóxel de ~2,4 m
+	auto before = tp::build_chunk(src, none, kc, cs);
+	auto after = tp::build_chunk(src, edits, kc, cs, before->columns);
+	auto lowest_near = [&](const tp::ChunkMesh &mm) {
+		double low = 1e300;
+		for (size_t i = 0; i < mm.terrain.vertex_count(); ++i) {
+			const tp::Vec3 p = tp::Vec3(mm.terrain.positions[i * 3], mm.terrain.positions[i * 3 + 1], mm.terrain.positions[i * 3 + 2]) + mm.origin;
+			if ((p - surface).length() < 8.0) {
+				low = std::min(low, p.length());
+			}
+		}
+		return low;
+	};
+	CHECK(lowest_near(*after) < lowest_near(*before) - 3.0);
+
+	// El rayo desde arriba choca con el terreno excavado.
+	const tp::RayHit hit = tp::raycast_terrain(src, edits, surface + dir * 30.0, -dir, 100.0, fine);
+	CHECK(hit.hit && hit.distance > 33.0 && hit.distance < 38.0);
+	CHECK(hit.normal.dot(dir) > 0.5);
+
+	std::printf("chunks: %zu y %zu vértices, %d capas, %.1f ms por chunk, %zu/%zu vértices de borde iguales\n",
+			ma->terrain.vertex_count(), mb->terrain.vertex_count(), ma->layers, ms, matched, pb.size());
+}
+
+void test_local_drainage() {
+	const World &w = world();
+	// Represa: se levanta una celda de río y se compara el recálculo local con el global.
+	uint32_t dam = tp::DrainageSimulator::NO_CELL;
+	for (uint32_t c = 0; c < w.grid->cell_count(); ++c) {
+		if (!w.sim->is_ocean(c) && w.sim->discharge(c) > 2000.0 && w.sim->surface(c) < 400.0) {
+			dam = c;
+			break;
+		}
+	}
+	CHECK(dam != tp::DrainageSimulator::NO_CELL);
+	if (dam == tp::DrainageSimulator::NO_CELL) {
+		return;
+	}
+	tp::DrainageSimulator local = *w.sim;
+	tp::DrainageSimulator global = *w.sim;
+	local.adjust_height(dam, 800.0);
+	global.adjust_height(dam, 800.0);
+	const auto t0 = std::chrono::steady_clock::now();
+	const auto change = local.recompute_flow_local({ dam });
+	const double local_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+	const auto t1 = std::chrono::steady_clock::now();
+	global.recompute_flow();
+	const double global_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+	CHECK(!change.receiver_changed.empty());
+	size_t differ = 0;
+	for (uint32_t c = 0; c < w.grid->cell_count(); ++c) {
+		if (local.receiver(c) != global.receiver(c) ||
+				std::abs(local.discharge(c) - global.discharge(c)) > 1e-6 * (1.0 + global.discharge(c))) {
+			++differ;
+		}
+	}
+	CHECK(differ == 0);
+	std::printf("drenaje local: %zu celdas en la región, %zu receptores cambiados, %.1f ms (global %.1f ms)\n",
+			change.region.size(), change.receiver_changed.size(), local_ms, global_ms);
+}
+
+void test_streamer() {
+	const World &w = world();
+	tp::StreamerSettings ss;
+	ss.max_depth = 16;
+	tp::TerrainStreamer streamer(w.source, ss);
+	const tp::Vec3 dir = w.source->find_spawn_direction();
+	std::vector<tp::RiverSegment> rivers;
+	w.source->gather_rivers(dir, 100.0, 0.0, rivers);
+	const double ground = w.source->radius() + w.source->column(dir, 0.0, rivers).height;
+	const tp::Vec3 camera = dir * (ground + 40.0);
+	const auto t0 = std::chrono::steady_clock::now();
+	size_t meshes = 0;
+	for (int frame = 0; frame < 20000; ++frame) {
+		streamer.update(camera);
+		for (const auto &e : streamer.take_events()) {
+			meshes += e.kind == tp::StreamEvent::MESH ? 1 : 0;
+		}
+		if (streamer.is_idle() && frame > 2) {
+			break;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+	}
+	const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+	const tp::StreamerStats st = streamer.stats();
+	for (int d = 0; d <= ss.max_depth; ++d) {
+		std::printf("%d:%d ", d, st.visible_by_depth[d]);
+	}
+	std::printf("\n");
+	CHECK(streamer.is_idle());
+	CHECK(st.deepest_visible == ss.max_depth);
+	CHECK(streamer.is_detailed_at(camera));
+	CHECK(st.visible > 20);
+
+	// Una edición rearma solo unos pocos chunks.
+	streamer.add_edit(tp::TerrainEdit{ dir * ground, 5.0, false });
+	size_t rebuilt = 0;
+	for (int frame = 0; frame < 5000; ++frame) {
+		streamer.update(camera);
+		for (const auto &e : streamer.take_events()) {
+			rebuilt += e.kind == tp::StreamEvent::MESH ? 1 : 0;
+		}
+		if (streamer.is_idle()) {
+			break;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	CHECK(rebuilt > 0 && rebuilt < 20);
+	std::printf("streamer: %zu nodos, %zu visibles, %zu triángulos, %zu mallas en %.0f ms (%.1f ms/chunk), "
+				"la edición rearmó %zu\n",
+			st.nodes, st.visible, st.triangles, meshes, load_ms, st.last_build_ms, rebuilt);
+}
+
 } // namespace
 
 int main() {
@@ -210,6 +493,11 @@ int main() {
 	test_noise_determinism();
 	test_drainage();
 	test_climate();
+	test_macro_continuity();
+	test_column_determinism();
+	test_chunks();
+	test_local_drainage();
+	test_streamer();
 	if (failures) {
 		std::printf("%d fallos\n", failures);
 		return 1;
